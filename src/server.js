@@ -5,6 +5,9 @@ import { config } from "./config.js";
 import { initAgent, runAgent } from "./agent.js";
 import { closeMcpClient } from "./mcp.js";
 
+const STARTUP_VERSION = "2026-05-31-listen-first-v2";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 const app = express();
 app.use(express.json({ limit: "1mb" }));
 app.use(
@@ -13,6 +16,10 @@ app.use(
     methods: ["GET", "POST", "OPTIONS"],
   })
 );
+
+let agentReady = false;
+let agentError = null;
+let initAttempts = 0;
 
 function requireApiKey(req, res, next) {
   if (!config.apiKey) return next();
@@ -27,12 +34,24 @@ app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "weather-agent",
+    version: STARTUP_VERSION,
     model: config.model,
     weatherMcpUrl: config.weatherMcpUrl,
+    agentReady,
+    initAttempts,
+    ...(agentError ? { lastError: agentError } : {}),
   });
 });
 
 app.post("/v1/chat", requireApiKey, async (req, res) => {
+  if (!agentReady) {
+    return res.status(503).json({
+      error: "Agent still connecting to weather-mcp. Retry in 30–60s.",
+      agentReady,
+      initAttempts,
+      lastError: agentError,
+    });
+  }
   try {
     const message = String(req.body?.message ?? "").trim();
     if (!message) {
@@ -47,14 +66,33 @@ app.post("/v1/chat", requireApiKey, async (req, res) => {
   }
 });
 
-await initAgent();
+console.log(`[startup] weather-agent ${STARTUP_VERSION}`);
 
-const server = app.listen(config.port, () => {
-  console.log(`Weather agent API http://localhost:${config.port}`);
-  console.log(`  Health: GET /health`);
-  console.log(`  Chat:   POST /v1/chat`);
-  console.log(`  MCP:    ${config.weatherMcpUrl}`);
+const server = app.listen(config.port, "0.0.0.0", () => {
+  console.log(`[startup] listening on 0.0.0.0:${config.port}`);
+  console.log(`  MCP: ${config.weatherMcpUrl}`);
 });
+
+async function startAgentWithRetry() {
+  while (true) {
+    initAttempts += 1;
+    try {
+      console.log(`[startup] MCP init attempt ${initAttempts}...`);
+      await initAgent();
+      agentReady = true;
+      agentError = null;
+      console.log(`[startup] agent ready after ${initAttempts} attempt(s)`);
+      return;
+    } catch (err) {
+      agentReady = false;
+      agentError = err.message;
+      console.error(`[startup] attempt ${initAttempts} failed: ${err.message}`);
+      await sleep(30000);
+    }
+  }
+}
+
+startAgentWithRetry();
 
 async function shutdown() {
   server.close();
